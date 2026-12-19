@@ -967,6 +967,97 @@ func TestSourceColumnsKeepsPhysicalProjectionAndStar(t *testing.T) {
 	}
 }
 
+func TestProjectionAndFilterReferences(t *testing.T) {
+	rename, err := Compile([]definition.Transform{{
+		SourceTable: `db\.users`,
+		Projection:  "id, name AS customer_name",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameColumns(rename.ProjectedColumns("db", "users"), []string{"id", "customer_name"}) {
+		t.Fatalf("rename output %#v", rename.ProjectedColumns("db", "users"))
+	}
+	if !sameColumns(rename.ProjectionReferences("db", "users"), []string{"id", "name"}) {
+		t.Fatalf("rename refs %#v", rename.ProjectionReferences("db", "users"))
+	}
+	if !sameColumns(rename.SourceColumns("db", "users", []string{"id", "name", "age"}), []string{"id", "name"}) {
+		t.Fatalf("rename source %#v", rename.SourceColumns("db", "users", []string{"id", "name", "age"}))
+	}
+
+	hash, err := Compile([]definition.Transform{{
+		SourceTable: `db\.users`,
+		Projection:  "id, md5(name) AS name_hash",
+		Filter:      "age > 1 AND name <> ''",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameColumns(hash.ProjectedColumns("db", "users"), []string{"id", "name_hash"}) {
+		t.Fatalf("hash output %#v", hash.ProjectedColumns("db", "users"))
+	}
+	if !sameColumns(hash.ProjectionReferences("db", "users"), []string{"id", "name"}) {
+		t.Fatalf("hash refs %#v", hash.ProjectionReferences("db", "users"))
+	}
+	if !sameColumns(hash.FilterReferences("db", "users"), []string{"age", "name"}) {
+		t.Fatalf("filter refs %#v", hash.FilterReferences("db", "users"))
+	}
+	if !sameColumns(hash.SourceColumns("db", "users", []string{"id", "name", "age"}), []string{"id", "name", "age"}) {
+		t.Fatalf("hash source %#v", hash.SourceColumns("db", "users", []string{"id", "name", "age"}))
+	}
+	if hash.IdentityProjection("db", "users") {
+		t.Fatal("computed projection must not be treated as identity")
+	}
+}
+
+func TestValidateSchemaCachesMatchedTableOnly(t *testing.T) {
+	set, err := Compile([]definition.Transform{
+		{SourceTable: `db\.users`, Projection: "id, UPPER(name) AS name_upper"},
+		{SourceTable: `db\.orders`, Projection: "id, amount"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	users := schema.Table{
+		Database: "db", Table: "users",
+		Columns: []schema.Column{{Name: "id", Type: "int"}, {Name: "name", Type: "varchar(8)"}},
+	}
+	if err := set.ValidateSchema(users); err != nil {
+		t.Fatal(err)
+	}
+	if set.schemaCols("db", "users") == nil {
+		t.Fatal("matched table must be cached by ValidateSchema")
+	}
+	_ = set.ProjectTable(schema.Table{
+		Database: "db", Table: "other",
+		Columns: []schema.Column{{Name: "id", Type: "int"}},
+	})
+	if set.schemaCols("db", "other") != nil {
+		t.Fatal("unmatched ProjectTable must not cache schema")
+	}
+	out := set.ProjectTable(users)
+	if len(out.Columns) != 2 || out.Columns[1].Name != "name_upper" {
+		t.Fatalf("projected %#v", out.Columns)
+	}
+	got, ok, err := set.Apply(event.Event{
+		Op: event.OpCreate, SourceDatabase: "db", SourceTable: "users",
+		After: map[string]any{"id": int64(1), "name": "ann"},
+	})
+	if err != nil || !ok || got.After["name_upper"] != "ANN" {
+		t.Fatalf("apply after ValidateSchema %#v ok=%v err=%v", got, ok, err)
+	}
+	orders := schema.Table{
+		Database: "db", Table: "orders",
+		Columns: []schema.Column{{Name: "id", Type: "int"}, {Name: "amount", Type: "int"}},
+	}
+	if err := set.ValidateSchema(orders); err != nil {
+		t.Fatal(err)
+	}
+	if set.schemaCols("db", "users") == nil || set.schemaCols("db", "orders") == nil {
+		t.Fatal("each matched table keeps its own schema cache")
+	}
+}
+
 func sameColumns(got, want []string) bool {
 	if len(got) != len(want) {
 		return false

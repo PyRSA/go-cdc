@@ -174,13 +174,6 @@ func (s *Set) ValidateSchema(table schema.Table) error {
 // A primary key that the projection drops is not copied onto the sink table.
 // Secondary indexes that reference a dropped column are discarded.
 func (s *Set) ProjectTable(table schema.Table) schema.Table {
-	if s != nil {
-		cols := map[string]schema.Column{}
-		for _, column := range table.Columns {
-			cols[strings.ToLower(column.Name)] = column
-		}
-		s.rememberSchema(table.Database, table.Table, cols)
-	}
 	out := schema.Table{
 		Database:    table.Database,
 		Table:       table.Table,
@@ -425,11 +418,11 @@ func (s *Set) ProjectedColumns(database, table string) []string {
 	return out
 }
 
-// SourceColumns returns the physical source columns a snapshot must read.
-// Computed projection aliases are never included. A nil result means every
-// available column is kept. Names are taken from available so the source
-// table's original spelling is preserved.
-func (s *Set) SourceColumns(database, table string, available []string) []string {
+// ProjectionReferences returns the source columns referenced by an explicit
+// projection. Output aliases are omitted. A nil result means every source
+// column is kept (`*`, omitted projection, or no matching rule). An empty
+// non-nil result means the projection is explicit but references no source column.
+func (s *Set) ProjectionReferences(database, table string) []string {
 	if s == nil {
 		return nil
 	}
@@ -437,16 +430,73 @@ func (s *Set) SourceColumns(database, table string, available []string) []string
 	if !ok || rule.allColumns || len(rule.items) == 0 {
 		return nil
 	}
-	needed := map[string]struct{}{}
+	var refs []string
+	seen := map[string]struct{}{}
 	for _, item := range rule.items {
-		for _, ref := range item.expr.refs() {
-			needed[strings.ToLower(ref)] = struct{}{}
+		refs = appendUniqueRefs(refs, seen, item.expr.refs())
+	}
+	if refs == nil {
+		return []string{}
+	}
+	return refs
+}
+
+// FilterReferences returns the source columns referenced by the matching filter.
+// A nil result means there is no filter.
+func (s *Set) FilterReferences(database, table string) []string {
+	if s == nil {
+		return nil
+	}
+	rule, ok := s.match(database, table)
+	if !ok || rule.filter == nil {
+		return nil
+	}
+	var refs []string
+	seen := map[string]struct{}{}
+	refs = appendUniqueRefs(refs, seen, rule.filter.refs())
+	if refs == nil {
+		return []string{}
+	}
+	return refs
+}
+
+func (s *Set) projectsAllColumns(database, table string) bool {
+	if s == nil {
+		return true
+	}
+	rule, ok := s.match(database, table)
+	return !ok || rule.allColumns || len(rule.items) == 0
+}
+
+// IdentityProjection reports whether every projected output name is the same
+// source column. Computed expressions and renamed aliases return false.
+func (s *Set) IdentityProjection(database, table string) bool {
+	if s.projectsAllColumns(database, table) {
+		return true
+	}
+	rule, _ := s.match(database, table)
+	for _, item := range rule.items {
+		if item.sourceCol == "" || !strings.EqualFold(item.alias, item.sourceCol) {
+			return false
 		}
 	}
-	if rule.filter != nil {
-		for _, ref := range rule.filter.refs() {
-			needed[strings.ToLower(ref)] = struct{}{}
-		}
+	return true
+}
+
+// SourceColumns returns the physical source columns a snapshot must read.
+// Computed projection aliases are never included. A nil result means every
+// available column is kept. Names are taken from available so the source
+// table's original spelling is preserved.
+func (s *Set) SourceColumns(database, table string, available []string) []string {
+	if s.projectsAllColumns(database, table) {
+		return nil
+	}
+	needed := map[string]struct{}{}
+	for _, ref := range s.ProjectionReferences(database, table) {
+		needed[strings.ToLower(ref)] = struct{}{}
+	}
+	for _, ref := range s.FilterReferences(database, table) {
+		needed[strings.ToLower(ref)] = struct{}{}
 	}
 	out := make([]string, 0, len(needed))
 	seen := map[string]struct{}{}
@@ -460,6 +510,18 @@ func (s *Set) SourceColumns(database, table string, available []string) []string
 		}
 		seen[key] = struct{}{}
 		out = append(out, column)
+	}
+	return out
+}
+
+func appendUniqueRefs(out []string, seen map[string]struct{}, refs []string) []string {
+	for _, ref := range refs {
+		key := strings.ToLower(ref)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, ref)
 	}
 	return out
 }
