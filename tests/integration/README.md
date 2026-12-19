@@ -9,7 +9,7 @@ bash tests/integration/scripts/run.sh <sink> [profile] [variant] [suites] [test-
 | Sink | Suites (every sink runs its full list in **both** tiers; `heavy` only raises the writer count and the timeouts) |
 | --- | --- |
 | `mysql` | `func` TP-01..TP-13 (`sinks/mysql/harness/run_it.py`) + `types` TP-D01..D04 + `load` TP-L01..L04 + `scale` — all four in both tiers, on 5.7 and 8.0 alike |
-| `stdout` | `func` — the shared CDC JSON envelope (`sinks/stdout/harness/stdout_it.py`) |
+| `stdout` | `func` — TP-12 shared CDC JSON envelope + TP-21 transform scalar functions + TP-22 transform types (`sinks/stdout/harness/stdout_it.py`) |
 | `kafka` | `func` TP-K01..TP-K08 (`sinks/kafka/harness/kafka_it.py`); the load/peak points live inside the suite |
 | `doris` | `go` sink suite + `func` TP-DR01..DR07 + `scale` — all three in both tiers |
 | `elasticsearch` | `go` sink suite + `func` + `load` + `scale` — all four in **both** tiers on es8; es7/es9 stay `go`, `func` (a variant-dimension decision, not a tier cut) |

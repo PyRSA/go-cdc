@@ -164,7 +164,7 @@ func run(args []string) (code int) {
 		}
 	}()
 	sourceLog.Info("Binlog stream initialized successfully")
-	rules, err := transform.Compile(pipe.Transforms)
+	rules, err := transform.CompileZone(pipe.Transforms, pipe.Source.TimeZone)
 	if err != nil {
 		pipelineLog.Error("Failed to compile transforms", "error", err)
 		return 1

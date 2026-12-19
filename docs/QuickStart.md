@@ -41,7 +41,7 @@ Libraries linked into the binary (no separate connector packages to install):
 | Elasticsearch | Sink | [connectors/elasticsearch-sink.md](connectors/elasticsearch-sink.md) |
 | PostgreSQL | Sink | [connectors/postgresql-sink.md](connectors/postgresql-sink.md) |
 
-Pipeline concepts (transform, projection, route, schema evolution): [pipeline.md](pipeline.md). Optional logging (`console` / `file`): [logging.md](logging.md).
+Pipeline concepts (transform, projection, route, schema evolution): [pipeline.md](pipeline.md). Scalar functions: [transform-functions.md](transform-functions.md). Optional logging (`console` / `file`): [logging.md](logging.md).
 
 ## How to Use
 
@@ -127,10 +127,12 @@ Stop with `Ctrl+C` (SIGINT) or SIGTERM; go-cdc flushes and saves the checkpoint 
 | Write current state to PostgreSQL | [PostgreSQL Sink](connectors/postgresql-sink.md) |
 | Source options (startup mode, chunks, …) | [MySQL Source](connectors/mysql-source.md) |
 | Projection / filter / route / schema evolution | [Pipeline](pipeline.md) |
+| Scalar functions in projection / filter | [Transform functions](transform-functions.md) |
 
 ## Related Docs
 
 - [Pipeline](pipeline.md)
+- [Transform scalar functions](transform-functions.md)
 - Source connectors
   - [MySQL Source](connectors/mysql-source.md)
 - Sink connectors

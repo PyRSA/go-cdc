@@ -1,56 +1,73 @@
 // Package transform applies projection, filter, and business keys.
-// The first matching rule wins. Computed columns and functions are out of scope.
+// The first matching rule wins. Projection and filter share one expression engine.
 package transform
 
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/PyRSA/go-cdc/common/event"
 	"github.com/PyRSA/go-cdc/common/schema"
 	"github.com/PyRSA/go-cdc/composer/definition"
+	"github.com/PyRSA/go-cdc/runtime/transform/functions"
 )
 
 // Rule is one compiled transform entry.
 type Rule struct {
 	source     *regexp.Regexp
-	columns    []string
+	items      []projItem
 	allColumns bool
-	filter     expr
+	filter     node
 	keys       []string
 }
 
 // Set is the ordered rule list from a pipeline.
 type Set struct {
-	rules []Rule
+	rules   []Rule
+	ctx     functions.Context
+	mu      sync.RWMutex
+	schemas map[string]map[string]schema.Column
 }
 
-// Compile prepares transform rules. An unknown column is rejected when the
-// source column list is supplied to Validate.
+// Compile prepares transform rules using UTC for date functions.
 func Compile(rules []definition.Transform) (*Set, error) {
-	set := &Set{}
+	return CompileZone(rules, "UTC")
+}
+
+// CompileZone prepares transform rules in the given source.server-time-zone.
+func CompileZone(rules []definition.Transform, timeZone string) (*Set, error) {
+	loc, err := loadZone(timeZone)
+	if err != nil {
+		return nil, err
+	}
+	set := &Set{ctx: functions.Context{Location: loc}}
 	for i, rule := range rules {
 		re, err := regexp.Compile(rule.SourceTable)
 		if err != nil {
 			return nil, fmt.Errorf("transform item %d: source-table: %w", i, err)
 		}
 		compiled := Rule{source: re, keys: splitList(rule.PrimaryKeys)}
-		projection := splitList(rule.Projection)
-		for _, column := range projection {
-			if column == "*" {
-				if len(projection) != 1 {
-					return nil, fmt.Errorf("transform item %d: projection * cannot be combined with other columns", i)
-				}
-				compiled.allColumns = true
-			}
+		items, all, err := parseProjection(rule.Projection)
+		if err != nil {
+			return nil, fmt.Errorf("transform item %d: projection: %w", i, err)
 		}
-		if !compiled.allColumns {
-			compiled.columns = projection
+		compiled.items = items
+		compiled.allColumns = all
+		for _, item := range items {
+			if err := validateExpr(item.expr); err != nil {
+				return nil, fmt.Errorf("transform item %d: projection: %w", i, err)
+			}
 		}
 		if strings.TrimSpace(rule.Filter) != "" {
 			filter, err := parseFilter(rule.Filter)
 			if err != nil {
+				return nil, fmt.Errorf("transform item %d: filter: %w", i, err)
+			}
+			if err := validateExpr(filter); err != nil {
 				return nil, fmt.Errorf("transform item %d: filter: %w", i, err)
 			}
 			compiled.filter = filter
@@ -60,31 +77,110 @@ func Compile(rules []definition.Transform) (*Set, error) {
 	return set, nil
 }
 
+func loadZone(zone string) (*time.Location, error) {
+	zone = strings.TrimSpace(zone)
+	if zone == "" || strings.EqualFold(zone, "UTC") || zone == "Z" {
+		return time.UTC, nil
+	}
+	if strings.HasPrefix(zone, "+") || strings.HasPrefix(zone, "-") {
+		sign := 1
+		raw := zone[1:]
+		if strings.HasPrefix(zone, "-") {
+			sign = -1
+		}
+		parts := strings.Split(raw, ":")
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("source.server-time-zone: %q", zone)
+		}
+		h, err1 := strconv.Atoi(parts[0])
+		m, err2 := strconv.Atoi(parts[1])
+		if err1 != nil || err2 != nil {
+			return nil, fmt.Errorf("source.server-time-zone: %q", zone)
+		}
+		return time.FixedZone(zone, sign*(h*3600+m*60)), nil
+	}
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		return nil, fmt.Errorf("source.server-time-zone: %q", zone)
+	}
+	return loc, nil
+}
+
 // Validate checks a projection against the columns of one source table.
 func (s *Set) Validate(database, table string, columns []string) error {
 	if s == nil {
 		return nil
 	}
 	rule, ok := s.match(database, table)
-	if !ok || rule.allColumns || len(rule.columns) == 0 {
+	if !ok {
 		return nil
 	}
 	known := map[string]struct{}{}
 	for _, column := range columns {
 		known[strings.ToLower(column)] = struct{}{}
 	}
-	for _, column := range rule.columns {
-		if _, found := known[strings.ToLower(column)]; !found {
-			return fmt.Errorf("transform.projection: column %s is not on %s.%s", column, database, table)
+	if !rule.allColumns && len(rule.items) > 0 {
+		for _, item := range rule.items {
+			for _, ref := range item.expr.refs() {
+				if _, found := known[strings.ToLower(ref)]; !found {
+					return fmt.Errorf("transform.projection: column %s is not on %s.%s", ref, database, table)
+				}
+			}
+		}
+	}
+	if rule.filter != nil {
+		for _, ref := range rule.filter.refs() {
+			if _, found := known[strings.ToLower(ref)]; !found {
+				return fmt.Errorf("transform.filter: column %s is not on %s.%s", ref, database, table)
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateSchema checks statically known result types against the source table.
+func (s *Set) ValidateSchema(table schema.Table) error {
+	if s == nil {
+		return nil
+	}
+	rule, ok := s.match(table.Database, table.Table)
+	if !ok {
+		return nil
+	}
+	cols := map[string]schema.Column{}
+	for _, column := range table.Columns {
+		cols[strings.ToLower(column.Name)] = column
+	}
+	s.rememberSchema(table.Database, table.Table, cols)
+	if !rule.allColumns {
+		for _, item := range rule.items {
+			if err := checkNodeTypes(item.expr, cols); err != nil {
+				return fmt.Errorf("transform.projection: %w", err)
+			}
+		}
+	}
+	if rule.filter != nil {
+		if err := checkNodeTypes(rule.filter, cols); err != nil {
+			return fmt.Errorf("transform.filter: %w", err)
 		}
 	}
 	return nil
 }
 
 // ProjectTable keeps the projected columns and the sink business key.
+// Callers must invoke ValidateSchema on the same source table first:
+// projection type inference depends on the resolved source schema.
+// ProjectTable does not itself perform full type validation.
 // A primary key that the projection drops is not copied onto the sink table.
 // Secondary indexes that reference a dropped column are discarded.
 func (s *Set) ProjectTable(table schema.Table) schema.Table {
+	if s != nil {
+		cols := map[string]schema.Column{}
+		for _, column := range table.Columns {
+			cols[strings.ToLower(column.Name)] = column
+		}
+		s.rememberSchema(table.Database, table.Table, cols)
+	}
 	out := schema.Table{
 		Database:    table.Database,
 		Table:       table.Table,
@@ -106,17 +202,10 @@ func (s *Set) ProjectTable(table schema.Table) schema.Table {
 	if !ok {
 		return filterIndexes(out)
 	}
-	if len(rule.columns) > 0 {
-		byName := map[string]schema.Column{}
-		for _, column := range table.Columns {
-			byName[strings.ToLower(column.Name)] = column
-		}
-		cols := make([]schema.Column, 0, len(rule.columns))
-		for _, name := range rule.columns {
-			column, found := byName[strings.ToLower(name)]
-			if found {
-				cols = append(cols, column)
-			}
+	if len(rule.items) > 0 {
+		cols := make([]schema.Column, 0, len(rule.items))
+		for _, item := range rule.items {
+			cols = append(cols, inferColumn(item, table))
 		}
 		out.Columns = cols
 	}
@@ -171,9 +260,9 @@ func filterIndexes(table schema.Table) schema.Table {
 //   - update stay-out: drop
 //
 // DDL events are returned unchanged. A miss keeps every column.
-func (s *Set) Apply(in event.Event) (event.Event, bool) {
+func (s *Set) Apply(in event.Event) (event.Event, bool, error) {
 	if in.Op == event.OpDDL || s == nil {
-		return in, true
+		return in, true, nil
 	}
 	rule, ok := s.match(in.SourceDatabase, in.SourceTable)
 	if !ok {
@@ -182,24 +271,33 @@ func (s *Set) Apply(in event.Event) (event.Event, bool) {
 		}
 	}
 	if !ok {
-		return in, true
+		return in, true, nil
+	}
+	schemaMap := s.schemaCols(in.SourceDatabase, in.SourceTable)
+	if schemaMap == nil {
+		schemaMap = s.schemaCols(in.Database, in.Table)
 	}
 	if rule.filter != nil {
-		beforeOK := in.Before != nil && rule.filter.eval(in.Before)
-		afterOK := in.After != nil && rule.filter.eval(in.After)
+		beforeOK, err := s.matchFilter(rule.filter, in.Before, schemaMap)
+		if err != nil {
+			return event.Event{}, false, err
+		}
+		afterOK, err := s.matchFilter(rule.filter, in.After, schemaMap)
+		if err != nil {
+			return event.Event{}, false, err
+		}
 		switch in.Op {
 		case event.OpCreate, event.OpRead:
-			if !afterOK {
-				return event.Event{}, false
+			if in.After == nil || !afterOK {
+				return event.Event{}, false, nil
 			}
 		case event.OpDelete:
-			if !beforeOK {
-				return event.Event{}, false
+			if in.Before == nil || !beforeOK {
+				return event.Event{}, false, nil
 			}
 		case event.OpUpdate:
 			switch {
 			case beforeOK && afterOK:
-				// stay in
 			case beforeOK && !afterOK:
 				in.Op = event.OpDelete
 				in.After = nil
@@ -207,23 +305,107 @@ func (s *Set) Apply(in event.Event) (event.Event, bool) {
 				in.Op = event.OpCreate
 				in.Before = nil
 			default:
-				return event.Event{}, false
+				return event.Event{}, false, nil
 			}
 		default:
-			if !rule.filter.eval(image(in)) {
-				return event.Event{}, false
+			ok, err := s.matchFilter(rule.filter, image(in), schemaMap)
+			if err != nil {
+				return event.Event{}, false, err
+			}
+			if !ok {
+				return event.Event{}, false, nil
 			}
 		}
 	}
-	if len(rule.columns) > 0 {
-		in.Before = project(in.Before, rule.columns)
-		in.After = project(in.After, rule.columns)
-		in.Columns = append([]string(nil), rule.columns...)
+	if len(rule.items) > 0 {
+		before, err := s.projectRow(in.Before, rule.items, schemaMap)
+		if err != nil {
+			return event.Event{}, false, err
+		}
+		after, err := s.projectRow(in.After, rule.items, schemaMap)
+		if err != nil {
+			return event.Event{}, false, err
+		}
+		in.Before = before
+		in.After = after
+		cols := make([]string, len(rule.items))
+		for i, item := range rule.items {
+			cols[i] = item.alias
+		}
+		in.Columns = cols
 	}
 	if len(rule.keys) > 0 {
 		in.Keys = append([]string(nil), rule.keys...)
 	}
-	return in, true
+	return in, true, nil
+}
+
+func (s *Set) matchFilter(filter node, row map[string]any, cols map[string]schema.Column) (bool, error) {
+	if row == nil {
+		return false, nil
+	}
+	value, err := filter.eval(s.ctx, row, cols)
+	if err != nil {
+		return false, err
+	}
+	if value == nil {
+		return false, nil
+	}
+	return asFilterBool(value), nil
+}
+
+func (s *Set) projectRow(row map[string]any, items []projItem, cols map[string]schema.Column) (map[string]any, error) {
+	if row == nil {
+		return nil, nil
+	}
+	out := make(map[string]any, len(items))
+	for _, item := range items {
+		if item.sourceCol != "" && item.alias == item.sourceCol {
+			value, ok := lookup(row, item.sourceCol)
+			if ok {
+				out[item.alias] = value
+			} else {
+				out[item.alias] = nil
+			}
+			continue
+		}
+		value, err := item.expr.eval(s.ctx, row, cols)
+		if err != nil {
+			return nil, err
+		}
+		if cols != nil {
+			value, err = functions.Coerce(s.ctx, value, item.expr.infer(cols))
+			if err != nil {
+				return nil, err
+			}
+		}
+		out[item.alias] = encodeValue(value)
+	}
+	return out, nil
+}
+
+func (s *Set) rememberSchema(database, table string, cols map[string]schema.Column) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.schemas == nil {
+		s.schemas = map[string]map[string]schema.Column{}
+	}
+	s.schemas[strings.ToLower(database+"."+table)] = cols
+}
+
+func (s *Set) schemaCols(database, table string) map[string]schema.Column {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.schemas == nil {
+		return nil
+	}
+	return s.schemas[strings.ToLower(database+"."+table)]
 }
 
 // ProjectedColumns returns the explicit projection for a source table.
@@ -233,10 +415,14 @@ func (s *Set) ProjectedColumns(database, table string) []string {
 		return nil
 	}
 	rule, ok := s.match(database, table)
-	if !ok || rule.allColumns || len(rule.columns) == 0 {
+	if !ok || rule.allColumns || len(rule.items) == 0 {
 		return nil
 	}
-	return append([]string(nil), rule.columns...)
+	out := make([]string, len(rule.items))
+	for i, item := range rule.items {
+		out[i] = item.alias
+	}
+	return out
 }
 
 func (s *Set) match(database, table string) (Rule, bool) {
@@ -262,22 +448,6 @@ func image(in event.Event) map[string]any {
 		return in.After
 	}
 	return in.Before
-}
-
-func project(row map[string]any, columns []string) map[string]any {
-	if row == nil {
-		return nil
-	}
-	out := make(map[string]any, len(columns))
-	for _, column := range columns {
-		value, ok := lookup(row, column)
-		if ok {
-			out[column] = value
-		} else {
-			out[column] = nil
-		}
-	}
-	return out
 }
 
 func splitList(raw string) []string {

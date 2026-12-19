@@ -10,7 +10,7 @@ bash tests/integration/scripts/run.sh <sink> [profile] [variant] [suites] [test-
 | Sink | 套件（所有 sink 两档都跑全量清单；`heavy` 仅放大峰值写并发与超时） |
 | --- | --- |
 | `mysql` | `func` TP-01..TP-13（`sinks/mysql/harness/run_it.py`）+ `types` TP-D01..D04 + `load` TP-L01..L04 + `scale` —— 四项两档全跑，5.7 与 8.0 一致 |
-| `stdout` | `func` — 共用的 CDC JSON 信封（`sinks/stdout/harness/stdout_it.py`） |
+| `stdout` | `func` — TP-12 共用 CDC JSON 信封 + TP-21 Transform 标量函数 + TP-22 Transform 类型（`sinks/stdout/harness/stdout_it.py`） |
 | `kafka` | `func` TP-K01..TP-K08（`sinks/kafka/harness/kafka_it.py`）；负载/峰值测试点就在套件内部 |
 | `doris` | `go` sink 套件 + `func` TP-DR01..DR07 + `scale` —— 三项两档全跑 |
 | `elasticsearch` | `go` sink 套件 + `func` + `load` + `scale` —— es8 两档都跑全部四项；es7/es9 仍为 `go`、`func`（由变体维度决定，不是档位裁剪） |

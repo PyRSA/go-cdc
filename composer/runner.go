@@ -28,7 +28,7 @@ type SpillFiles interface {
 // checkpoint file on the configured interval and on shutdown.
 func Run(ctx context.Context, pipe *definition.Pipeline, msgs <-chan source.Message, sk sink.Sink, store checkpoint.Store, state checkpoint.State, spill SpillFiles) error {
 	state.Normalize()
-	rules, err := transform.Compile(pipe.Transforms)
+	rules, err := transform.CompileZone(pipe.Transforms, pipe.Source.TimeZone)
 	if err != nil {
 		return err
 	}
@@ -201,7 +201,10 @@ func applyMessage(pipe *definition.Pipeline, rules *transform.Set, routes *route
 		if msg.Event.Op == event.OpDDL {
 			return applyDDL(pipe, rules, routes, sk, state, *msg.Event, msg.Schema != nil)
 		}
-		projected, ok := rules.Apply(*msg.Event)
+		projected, ok, err := rules.Apply(*msg.Event)
+		if err != nil {
+			return err
+		}
 		if ok {
 			*batch = append(*batch, routes.Apply(projected)...)
 		}
@@ -245,6 +248,9 @@ func applyCatalog(pipe *definition.Pipeline, rules *transform.Set, routes *route
 		names[i] = column.Name
 	}
 	if err := rules.Validate(table.Database, table.Table, names); err != nil {
+		return err
+	}
+	if err := rules.ValidateSchema(table); err != nil {
 		return err
 	}
 	if pipe.Sink.Type == "postgresql" {

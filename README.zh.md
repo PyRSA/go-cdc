@@ -12,7 +12,7 @@ go-cdc 是一个用 YAML 描述同步作业的 CDC 工具：从 MySQL 捕获全�
 
 - MySQL 源（全量快照 + binlog）
 - Stdout Sink（换行 JSON）、MySQL Sink、Kafka Sink（至少一次）、Doris Sink（UNIQUE KEY + Stream Load，至少一次）、Elasticsearch 7/8/9 Sink（`sink.version`，默认 8），以及 PostgreSQL Sink（当前状态写入，自动建表与结构变更同步需显式开启）
-- 列投影、行过滤、表路由、结构变更策略、文件检查点
+- 列投影、计算列、标量函数、行过滤、表路由、结构变更策略、文件检查点
 - **注意：** stdout JSON 已改为与 Kafka 共用的 Debezium 风格信封（`source.db` / `source.table`），不再使用顶层 `database` / `table`
 
 ## 环境构建
@@ -91,6 +91,7 @@ make test        # go test -race
 
 - [QuickStart](docs/QuickStart.md)
 - [Pipeline](docs/pipeline.md)
+- [Transform 标量函数](docs/transform-functions.md)
 - Source connectors
   - [MySQL Source](docs/connectors/mysql-source.md)
 - Sink connectors
