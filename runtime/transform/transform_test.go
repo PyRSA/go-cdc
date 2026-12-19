@@ -884,6 +884,101 @@ func TestLikeApplyCompatibility(t *testing.T) {
 	}
 }
 
+func TestSourceColumnsReadsComputedRefsNotAliases(t *testing.T) {
+	available := []string{"id", "name", "city", "c_tinyint"}
+	upper, err := Compile([]definition.Transform{{
+		SourceTable: `db\.t`,
+		Projection:  "UPPER(name) AS name_upper",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := upper.SourceColumns("db", "t", available)
+	if !sameColumns(got, []string{"name"}) {
+		t.Fatalf("UPPER alias columns %#v", got)
+	}
+	if upper.ProjectedColumns("db", "t")[0] != "name_upper" {
+		t.Fatalf("ProjectedColumns should keep output alias: %#v", upper.ProjectedColumns("db", "t"))
+	}
+
+	cast, err := Compile([]definition.Transform{{
+		SourceTable: `db\.t`,
+		Projection:  "CAST(c_tinyint AS TINYINT) AS v_tinyint",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = cast.SourceColumns("db", "t", available)
+	if !sameColumns(got, []string{"c_tinyint"}) {
+		t.Fatalf("CAST alias columns %#v", got)
+	}
+}
+
+func TestSourceColumnsIncludesUnprojectedFilterColumn(t *testing.T) {
+	set, err := Compile([]definition.Transform{{
+		SourceTable: `db\.t`,
+		Projection:  "id, UPPER(name) AS name_upper",
+		Filter:      "city = 'hz'",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := set.SourceColumns("db", "t", []string{"ID", "Name", "City", "note"})
+	if !sameColumns(got, []string{"ID", "Name", "City"}) {
+		t.Fatalf("filter source columns %#v", got)
+	}
+}
+
+func TestSourceColumnsKeepsPhysicalProjectionAndStar(t *testing.T) {
+	available := []string{"id", "name", "city"}
+	physical, err := Compile([]definition.Transform{{
+		SourceTable: `db\.t`,
+		Projection:  "id, name",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := physical.SourceColumns("db", "t", available)
+	if !sameColumns(got, []string{"id", "name"}) {
+		t.Fatalf("physical projection %#v", got)
+	}
+
+	star, err := Compile([]definition.Transform{{
+		SourceTable: `db\.t`,
+		Projection:  "*",
+		Filter:      "city = 'hz'",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if star.SourceColumns("db", "t", available) != nil {
+		t.Fatalf("star projection must keep every column")
+	}
+
+	omitted, err := Compile([]definition.Transform{{
+		SourceTable: `db\.t`,
+		Filter:      "city = 'hz'",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if omitted.SourceColumns("db", "t", available) != nil {
+		t.Fatalf("omitted projection must keep every column")
+	}
+}
+
+func sameColumns(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func contains(s, part string) bool {
 	return len(s) >= len(part) && (s == part || len(part) == 0 || index(s, part) >= 0)
 }

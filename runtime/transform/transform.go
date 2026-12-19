@@ -425,6 +425,45 @@ func (s *Set) ProjectedColumns(database, table string) []string {
 	return out
 }
 
+// SourceColumns returns the physical source columns a snapshot must read.
+// Computed projection aliases are never included. A nil result means every
+// available column is kept. Names are taken from available so the source
+// table's original spelling is preserved.
+func (s *Set) SourceColumns(database, table string, available []string) []string {
+	if s == nil {
+		return nil
+	}
+	rule, ok := s.match(database, table)
+	if !ok || rule.allColumns || len(rule.items) == 0 {
+		return nil
+	}
+	needed := map[string]struct{}{}
+	for _, item := range rule.items {
+		for _, ref := range item.expr.refs() {
+			needed[strings.ToLower(ref)] = struct{}{}
+		}
+	}
+	if rule.filter != nil {
+		for _, ref := range rule.filter.refs() {
+			needed[strings.ToLower(ref)] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(needed))
+	seen := map[string]struct{}{}
+	for _, column := range available {
+		key := strings.ToLower(column)
+		if _, want := needed[key]; !want {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, column)
+	}
+	return out
+}
+
 func (s *Set) match(database, table string) (Rule, bool) {
 	id := database + "." + table
 	for _, rule := range s.rules {

@@ -225,8 +225,8 @@ func run(args []string) (code int) {
 			if err := rules.Validate(database, table, columns); err != nil {
 				return nil, err
 			}
-			if projected := rules.ProjectedColumns(database, table); len(projected) > 0 {
-				return projected, nil
+			if selected := rules.SourceColumns(database, table, columns); selected != nil {
+				return selected, nil
 			}
 			return columns, nil
 		},

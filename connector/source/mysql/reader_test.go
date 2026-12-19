@@ -16,6 +16,7 @@ import (
 	"github.com/PyRSA/go-cdc/composer/definition"
 	"github.com/PyRSA/go-cdc/connector/source"
 	"github.com/PyRSA/go-cdc/runtime/checkpoint"
+	"github.com/PyRSA/go-cdc/runtime/transform"
 )
 
 func TestInitialSnapshotThenBinlogFromLowWatermark(t *testing.T) {
@@ -236,9 +237,102 @@ func TestSnapshotUsesProjectedColumns(t *testing.T) {
 	if errMsg := captureErr(t, cap); errMsg != "" {
 		t.Fatal(errMsg)
 	}
-	if len(db.cols) != 1 || db.cols[0] != "name" {
+	if !hasColumn(db.cols, "name") || !hasColumn(db.cols, "id") {
 		t.Fatalf("columns %#v", db.cols)
 	}
+	if hasColumn(db.cols, "name_upper") {
+		t.Fatalf("computed alias leaked into snapshot select: %#v", db.cols)
+	}
+}
+
+func TestSnapshotSelectsTransformSourceColumns(t *testing.T) {
+	rules, err := transform.Compile([]definition.Transform{{
+		SourceTable: `db\.t`,
+		Projection:  "UPPER(name) AS name_upper, CAST(name AS CHAR) AS v_tinyint",
+		Filter:      "name <> ''",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := newMemDB([]string{"1"})
+	cap := &Capture{
+		Config: definition.Source{StartupMode: definition.StartupSnapshot, ChunkSize: 2, Tables: mustSelector(t)},
+		DB:     db,
+		Stream: &memStream{},
+		Project: func(database, table string, columns []string) ([]string, error) {
+			if err := rules.Validate(database, table, columns); err != nil {
+				return nil, err
+			}
+			if selected := rules.SourceColumns(database, table, columns); selected != nil {
+				return selected, nil
+			}
+			return columns, nil
+		},
+	}
+	if errMsg := captureErr(t, cap); errMsg != "" {
+		t.Fatal(errMsg)
+	}
+	if !hasColumn(db.cols, "name") || !hasColumn(db.cols, "id") {
+		t.Fatalf("columns %#v", db.cols)
+	}
+	if hasColumn(db.cols, "name_upper") || hasColumn(db.cols, "v_tinyint") {
+		t.Fatalf("computed alias leaked into ReadChunk: %#v", db.cols)
+	}
+}
+
+func TestSnapshotKeepsChunkKeyWhenProjectionOmitsIt(t *testing.T) {
+	db := newMemDB([]string{"1"})
+	cap := &Capture{
+		Config: definition.Source{StartupMode: definition.StartupSnapshot, ChunkSize: 2, Tables: mustSelector(t)},
+		DB:     db,
+		Stream: &memStream{},
+		Project: func(_, _ string, _ []string) ([]string, error) {
+			return []string{"name"}, nil
+		},
+	}
+	if errMsg := captureErr(t, cap); errMsg != "" {
+		t.Fatal(errMsg)
+	}
+	if !hasColumn(db.cols, "name") || !hasColumn(db.cols, "id") {
+		t.Fatalf("chunk key missing from snapshot select: %#v", db.cols)
+	}
+}
+
+func TestSnapshotStarProjectionReadsEveryColumn(t *testing.T) {
+	rules, err := transform.Compile([]definition.Transform{{
+		SourceTable: `db\.t`,
+		Projection:  "*",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := newMemDB([]string{"1"})
+	cap := &Capture{
+		Config: definition.Source{StartupMode: definition.StartupSnapshot, ChunkSize: 2, Tables: mustSelector(t)},
+		DB:     db,
+		Stream: &memStream{},
+		Project: func(database, table string, columns []string) ([]string, error) {
+			if selected := rules.SourceColumns(database, table, columns); selected != nil {
+				return selected, nil
+			}
+			return columns, nil
+		},
+	}
+	if errMsg := captureErr(t, cap); errMsg != "" {
+		t.Fatal(errMsg)
+	}
+	if !hasColumn(db.cols, "id") || !hasColumn(db.cols, "name") {
+		t.Fatalf("star projection columns %#v", db.cols)
+	}
+}
+
+func hasColumn(columns []string, name string) bool {
+	for _, column := range columns {
+		if strings.EqualFold(column, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func captureErr(t *testing.T, cap *Capture) string {
