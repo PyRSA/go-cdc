@@ -12,7 +12,7 @@ Features in this release:
 
 - MySQL source (snapshot + binlog)
 - Stdout sink (newline-delimited JSON), MySQL sink, Kafka sink (at-least-once), Doris sink (UNIQUE KEY + Stream Load, at-least-once), Elasticsearch 7/8/9 sink (`sink.version`, default 8), and PostgreSQL sink (current-state DML, with opt-in table creation and schema evolution)
-- Projection, filter, table route, schema-change policy, file checkpoints
+- Projection, computed columns, scalar functions, filter, table route, schema-change policy, file checkpoints
 - **Note:** stdout JSON now uses the shared Debezium-inspired envelope (`source.db` / `source.table`); older top-level `database` / `table` fields are gone
 
 ## Build Environment
@@ -99,6 +99,7 @@ See the guides under `[docs/](docs/)`:
 
 - [QuickStart](docs/QuickStart.md)
 - [Pipeline](docs/pipeline.md)
+- [Transform scalar functions](docs/transform-functions.md)
 - Source connectors
   - [MySQL Source](docs/connectors/mysql-source.md)
 - Sink connectors

@@ -1,8 +1,9 @@
 # Reusable sink workflow: stdout (the shared CDC JSON envelope).
 #
-# The suite reuses the MySQL harness entry point (sinks/stdout/harness/stdout_it.py
-# is a thin wrapper over run_it.main(only="stdout")), so the stack here is the
-# MySQL source plus nothing else.
+# The suite runs sinks/stdout/harness/stdout_it.py: TP-12 reuses the MySQL
+# harness stdout case, then TP-21 covers Transform scalar functions and TP-22
+# covers source/CAST/result types on the same MySQL source. The stack here is
+# the MySQL source plus nothing else.
 #
 #   profile  normal | heavy -> func   (no load/scale layer: it writes to a file)
 #   variant  empty -> the default MySQL image (mapped by `logger.sh:

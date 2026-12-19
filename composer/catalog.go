@@ -46,7 +46,7 @@ func PrepareCatalog(pipe *definition.Pipeline, sk sink.Sink, tables []schema.Tab
 // Captured tables stay included even when the selector changed, because the
 // source may still replay their binlog; a dropped table cannot produce events.
 func finalTables(pipe *definition.Pipeline, tables []schema.Table, state checkpoint.State) ([]schema.Table, error) {
-	rules, err := transform.Compile(pipe.Transforms)
+	rules, err := transform.CompileZone(pipe.Transforms, pipe.Source.TimeZone)
 	if err != nil {
 		return nil, err
 	}
@@ -65,6 +65,9 @@ func finalTables(pipe *definition.Pipeline, tables []schema.Table, state checkpo
 			names[i] = column.Name
 		}
 		if err := rules.Validate(table.Database, table.Table, names); err != nil {
+			return nil, err
+		}
+		if err := rules.ValidateSchema(table); err != nil {
 			return nil, err
 		}
 		projected := rules.ProjectTable(table)

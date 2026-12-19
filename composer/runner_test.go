@@ -723,6 +723,207 @@ func TestAddColumnOutsideProjectionIsNotExecuted(t *testing.T) {
 	}
 }
 
+func TestComputedProjectionModifyIsNotForwarded(t *testing.T) {
+	err := runDDL(t, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`, Projection: "md5(name) AS name_hash",
+	}}, "ALTER TABLE db.users MODIFY COLUMN name VARCHAR(512)")
+	if err == nil || !strings.Contains(err.Error(), "name") || !strings.Contains(err.Error(), "projection references") {
+		t.Fatalf("computed modify must fail closed: %v", err)
+	}
+}
+
+func TestRenamedProjectionModifyIsNotForwarded(t *testing.T) {
+	err := runDDL(t, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`, Projection: "id, name AS customer_name",
+	}}, "ALTER TABLE db.users MODIFY COLUMN name VARCHAR(512)")
+	if err == nil || !strings.Contains(err.Error(), "projection references") {
+		t.Fatalf("renamed modify must fail closed: %v", err)
+	}
+}
+
+func TestFilterOnlyModifyFailsClosed(t *testing.T) {
+	sk := &schemaSink{}
+	err := runDDLSink(t, sk, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`,
+		Projection:  "id, name",
+		Filter:      "age > 0",
+	}}, "ALTER TABLE db.users MODIFY COLUMN age bigint")
+
+	if err == nil || !strings.Contains(err.Error(), "filter references") {
+		t.Fatalf("filter-only modify must fail closed: %v", err)
+	}
+
+	if len(sk.applied) != 0 {
+		t.Fatalf("filter-only modify reached sink: %#v", sk.applied)
+	}
+}
+
+func TestUnreferencedColumnModifyIsIgnored(t *testing.T) {
+	sk := &schemaSink{}
+	err := runDDLSink(t, sk, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`, Projection: "id, md5(name) AS name_hash",
+	}}, "ALTER TABLE db.users MODIFY COLUMN age bigint")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sk.applied) != 0 {
+		t.Fatalf("unreferenced DDL reached sink: %#v", sk.applied)
+	}
+}
+
+func TestDropComputedDependencyFailsClosed(t *testing.T) {
+	err := runDDL(t, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`, Projection: "md5(name) AS name_hash",
+	}}, "ALTER TABLE db.users DROP COLUMN name")
+	if err == nil || !strings.Contains(err.Error(), "projection references") {
+		t.Fatalf("drop dependency must fail closed: %v", err)
+	}
+}
+
+func TestRenameComputedDependencyFailsClosed(t *testing.T) {
+	err := runDDL(t, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`, Projection: "md5(name) AS name_hash",
+	}}, "ALTER TABLE db.users RENAME COLUMN name TO full_name")
+	if err == nil || !strings.Contains(err.Error(), "projection references") {
+		t.Fatalf("rename dependency must fail closed: %v", err)
+	}
+}
+
+func TestDropFilterOnlyColumnFailsClosed(t *testing.T) {
+	err := runDDL(t, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`, Projection: "id, name", Filter: "age > 0",
+	}}, "ALTER TABLE db.users DROP COLUMN age")
+	if err == nil || !strings.Contains(err.Error(), "filter references") {
+		t.Fatalf("drop filter column must fail closed: %v", err)
+	}
+}
+
+func TestStarProjectionAddAndDropStayVisible(t *testing.T) {
+	sk := &schemaSink{}
+	if err := runDDLSink(t, sk, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`, Projection: "*",
+	}}, "ALTER TABLE db.users ADD COLUMN age int"); err != nil {
+		t.Fatal(err)
+	}
+	if len(sk.applied) != 1 {
+		t.Fatalf("star add %#v", sk.applied)
+	}
+	sk = &schemaSink{}
+	if err := runDDLSink(t, sk, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`, Projection: "*",
+	}}, "ALTER TABLE db.users DROP COLUMN age"); err != nil {
+		t.Fatal(err)
+	}
+	if len(sk.applied) != 1 {
+		t.Fatalf("star drop %#v", sk.applied)
+	}
+}
+
+func TestIdentityProjectionModifyStillExecutes(t *testing.T) {
+	sk := &schemaSink{}
+	if err := runDDLSink(t, sk, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`, Projection: "id, name",
+	}}, "ALTER TABLE db.users MODIFY COLUMN name VARCHAR(512)"); err != nil {
+		t.Fatal(err)
+	}
+	if len(sk.applied) != 1 {
+		t.Fatalf("identity modify %#v", sk.applied)
+	}
+}
+
+func TestDropIdentityProjectionDependencyFailsClosed(t *testing.T) {
+	err := runDDL(t, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`,
+		Projection:  "id, name",
+	}}, "ALTER TABLE db.users DROP COLUMN name")
+
+	if err == nil || !strings.Contains(err.Error(), "explicit projection references") {
+		t.Fatalf("drop identity dependency must fail closed: %v", err)
+	}
+}
+
+func TestRenameIdentityProjectionDependencyFailsClosed(t *testing.T) {
+	err := runDDL(t, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`,
+		Projection:  "id, name",
+	}}, "ALTER TABLE db.users RENAME COLUMN name TO full_name")
+
+	if err == nil || !strings.Contains(err.Error(), "explicit projection references") {
+		t.Fatalf("rename identity dependency must fail closed: %v", err)
+	}
+}
+
+func TestDropProjectedAndFilteredDependencyFailsClosed(t *testing.T) {
+	err := runDDL(t, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`,
+		Projection:  "id, age",
+		Filter:      "age > 0",
+	}}, "ALTER TABLE db.users DROP COLUMN age")
+
+	if err == nil || !strings.Contains(err.Error(), "filter references") {
+		t.Fatalf("drop projected and filtered dependency must fail closed: %v", err)
+	}
+}
+
+func TestRenameProjectedAndFilteredDependencyFailsClosed(t *testing.T) {
+	err := runDDL(t, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`,
+		Projection:  "id, age",
+		Filter:      "age > 0",
+	}}, "ALTER TABLE db.users RENAME COLUMN age TO full_age")
+
+	if err == nil || !strings.Contains(err.Error(), "filter references") {
+		t.Fatalf("rename projected and filtered dependency must fail closed: %v", err)
+	}
+}
+
+func TestDropStarProjectionFilterDependencyFailsClosed(t *testing.T) {
+	err := runDDL(t, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`,
+		Projection:  "*",
+		Filter:      "age > 0",
+	}}, "ALTER TABLE db.users DROP COLUMN age")
+
+	if err == nil || !strings.Contains(err.Error(), "filter references") {
+		t.Fatalf("drop star filter dependency must fail closed: %v", err)
+	}
+}
+
+func TestRenameStarProjectionFilterDependencyFailsClosed(t *testing.T) {
+	err := runDDL(t, "mysql", []definition.Transform{{
+		SourceTable: `db\.users`,
+		Projection:  "*",
+		Filter:      "age > 0",
+	}}, "ALTER TABLE db.users RENAME COLUMN age TO full_age")
+
+	if err == nil || !strings.Contains(err.Error(), "filter references") {
+		t.Fatalf("rename star filter dependency must fail closed: %v", err)
+	}
+}
+
+func runDDL(t *testing.T, sinkType string, transforms []definition.Transform, ddl string) error {
+	t.Helper()
+	return runDDLSink(t, &schemaSink{}, sinkType, transforms, ddl)
+}
+
+func runDDLSink(t *testing.T, sk *schemaSink, sinkType string, transforms []definition.Transform, ddl string) error {
+	t.Helper()
+	msgs := make(chan source.Message, 2)
+	msgs <- source.Message{Event: &event.Event{
+		Op: event.OpDDL, Database: "db", Table: "users", SourceDatabase: "db", SourceTable: "users",
+		DDL: ddl,
+	}}
+	msgs <- source.Message{Position: &source.Position{File: "mysql-bin.000001", Pos: 90}}
+	close(msgs)
+	pipe := &definition.Pipeline{
+		Sink:       definition.Sink{Type: sinkType, AutoCreate: true},
+		Transforms: transforms,
+		Runtime:    definition.Runtime{RouteMode: definition.RouteAllMatch},
+		Checkpoint: definition.Checkpoint{Interval: time.Hour},
+	}
+	return Run(context.Background(), pipe, msgs, sk, checkpoint.Store{Path: filepath.Join(t.TempDir(), "checkpoint.ckpt")}, checkpoint.State{}, nil)
+}
+
 func TestCapturedSaveThenRemovesSpill(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "checkpoint.ckpt")
 	spill := &recordingSpill{}

@@ -52,8 +52,8 @@ Optional. Top-level list `transform:`. Each rule matches source tables and may s
 | Option | Required | Description |
 | --- | --- | --- |
 | `source-table` | yes | Regex matching full `database.table` |
-| `projection` | no | Column projection; see [Projection](#projection) |
-| `filter` | no | Row filter, e.g. `city = 'hz'`; non-matching rows are not written (updates may retract) |
+| `projection` | no | Column projection and computed columns; see [Projection](#projection) |
+| `filter` | no | Row filter expression, e.g. `city = 'hz'` or `CHAR_LENGTH(name) > 1`; non-matching rows are not written (updates may retract) |
 | `primary-keys` | no | Business key columns (comma-separated) |
 | `description` | no | Comment only |
 
@@ -79,11 +79,48 @@ Projection is the `projection` field under **Transform**. There is no top-level 
 | Omit `projection` | Keep all columns (after filter) |
 | `id, name, city` | Keep only listed columns |
 | `*` | Keep all columns (cannot mix with other names) |
+| `MD5(name) AS name_md5` | Computed column; `AS` alias is required |
+
+Projection and filter share one expression engine: functions, arithmetic (`+ - * / %`), `CAST` / `TRY_CAST`, `CASE`, `IF`, `COALESCE`, `IFNULL`, and `NULLIF`. Per-function signatures, examples, and limits: [transform-functions.md](transform-functions.md).
+
+```yaml
+transform:
+  - source-table: demo_db\.orders
+    projection: >
+      id,
+      name,
+      MD5(name) AS name_md5,
+      SHA256(name) AS name_sha256,
+      LENGTH(name) AS name_bytes,
+      CHAR_LENGTH(name) AS name_chars,
+      LEN(name) AS name_len,
+      YEAR(create_time) AS create_year,
+      REGEXP_REPLACE(phone, '[^0-9]', '') AS phone_digits
+    filter: >
+      CHAR_LENGTH(name) > 1
+      AND YEAR(create_time) >= 2025
+      AND REGEXP_LIKE(phone, '^[0-9+()-]+$')
+```
 
 Notes:
 
-- Column names must exist on the source table.
+- Plain column names must exist on the source table. Computed expressions may reference those columns.
 - If `primary-keys` is set, keys dropped by projection are not carried onto the sink table schema.
+- `LENGTH` / `BYTE_LENGTH` / `OCTET_LENGTH` count UTF-8 bytes. `CHAR_LENGTH` / `CHARACTER_LENGTH` / `LEN` count Unicode code points, not grapheme clusters. `LENGTH('中国') = 6`, `CHAR_LENGTH('中国') = 2`.
+- String positions are SQL 1-based and count Unicode code points. Invalid UTF-8 is rejected by character functions; byte-length functions still count bytes.
+- Date functions use `source.server-time-zone` (default `UTC`). `DATE_FORMAT` accepts Java `SimpleDateFormat` tokens such as `yyyy-MM-dd HH:mm:ss`; quoted literals such as `'T'` are kept, and unsupported letter tokens fail. `DAYOFWEEK` returns 1=Sunday .. 7=Saturday. `WEEK` is the ISO-8601 week number.
+- `TIMESTAMPADD` / `TIMESTAMPDIFF` accept an unquoted unit (`DAY`, `MONTH`, ...) or a quoted unit (`'DAY'`). `TIMESTAMPDIFF` counts complete units, so month/quarter/year boundaries follow MySQL. `DATE_ADD` always returns `DATETIME`, including date-only inputs, so one expression keeps one logical type.
+- `TO_TIMESTAMP` keeps the parsed wall-clock datetime. `TO_TIMESTAMP_LTZ` converts an offset-aware instant into `source.server-time-zone`. The pipeline stores both results as `datetime` strings; there is no separate `TIMESTAMP_LTZ` type.
+- DECIMAL results must fit `decimal(38,18)`: at most 20 integer digits and 18 fractional digits. Non-terminating expansions and out-of-range precision/scale fail instead of being truncated.
+- `NULL` arguments generally return `NULL`. `CONCAT` returns `NULL` if any argument is `NULL`; `CONCAT_WS` skips `NULL` values. Filter treats a `NULL` predicate as not matching.
+- `CAST` fails the job on conversion error; `TRY_CAST` returns `NULL`.
+- Regular expressions use Go RE2. Lookaround and backreferences are rejected.
+- `MD5` / `SHA1` / `SHA2*` write lowercase hex digests. They are fingerprints, not password hashes. `HMAC_*` is a keyed MAC, argument order `HMAC_*(message, key)`. `HEX` writes uppercase hex: integer arguments are encoded as the number (`HEX(255) = FF`), string/binary arguments as their bytes. `CRC32` is the IEEE checksum, not a cryptographic hash.
+- `UNHEX` and `FROM_BASE64_BINARY` return binary (`[]byte`) with schema type `longblob`. Doris v1 still rejects binary column types.
+- `REGEXP_EXTRACT_ALL` returns a string list. Stdout/Kafka encode it as a JSON array. There is no native `ARRAY` schema type; relational sinks are not fully supported for that result.
+- AES encryption is not implemented.
+
+Supported functions are listed with signatures and examples in [transform-functions.md](transform-functions.md).
 
 ---
 
@@ -233,6 +270,7 @@ checkpoint:
 ## Related Docs
 
 - [QuickStart](QuickStart.md)
+- [Transform scalar functions](transform-functions.md)
 - Source connectors
   - [MySQL Source](connectors/mysql-source.md)
 - Sink connectors

@@ -402,6 +402,9 @@ func (c *Capture) emitSplit(ctx context.Context, out chan<- source.Message, tabl
 		}
 		columns = projected
 	}
+	if columns != nil {
+		columns = withChunkKey(columns, key)
+	}
 	rows, err := c.DB.ReadChunk(ctx, table.Database, table.Table, columns, key, split.Low, split.High)
 	if err != nil {
 		return err
@@ -655,6 +658,20 @@ func projectedColumns(table schema.Table) []string {
 		out[i] = column.Name
 	}
 	return out
+}
+
+// withChunkKey keeps the snapshot page key in the SELECT list so paging can
+// advance even when the transform projection omitted that column.
+func withChunkKey(columns []string, key string) []string {
+	if key == "" {
+		return columns
+	}
+	for _, column := range columns {
+		if strings.EqualFold(column, key) {
+			return columns
+		}
+	}
+	return append(append([]string(nil), columns...), key)
 }
 
 func formatBinlogStartPosition(pos checkpoint.Position) string {

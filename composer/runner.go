@@ -28,7 +28,7 @@ type SpillFiles interface {
 // checkpoint file on the configured interval and on shutdown.
 func Run(ctx context.Context, pipe *definition.Pipeline, msgs <-chan source.Message, sk sink.Sink, store checkpoint.Store, state checkpoint.State, spill SpillFiles) error {
 	state.Normalize()
-	rules, err := transform.Compile(pipe.Transforms)
+	rules, err := transform.CompileZone(pipe.Transforms, pipe.Source.TimeZone)
 	if err != nil {
 		return err
 	}
@@ -201,7 +201,10 @@ func applyMessage(pipe *definition.Pipeline, rules *transform.Set, routes *route
 		if msg.Event.Op == event.OpDDL {
 			return applyDDL(pipe, rules, routes, sk, state, *msg.Event, msg.Schema != nil)
 		}
-		projected, ok := rules.Apply(*msg.Event)
+		projected, ok, err := rules.Apply(*msg.Event)
+		if err != nil {
+			return err
+		}
 		if ok {
 			*batch = append(*batch, routes.Apply(projected)...)
 		}
@@ -245,6 +248,9 @@ func applyCatalog(pipe *definition.Pipeline, rules *transform.Set, routes *route
 		names[i] = column.Name
 	}
 	if err := rules.Validate(table.Database, table.Table, names); err != nil {
+		return err
+	}
+	if err := rules.ValidateSchema(table); err != nil {
 		return err
 	}
 	if pipe.Sink.Type == "postgresql" {
@@ -312,8 +318,10 @@ func applyCatalog(pipe *definition.Pipeline, rules *transform.Set, routes *route
 func applyDDL(pipe *definition.Pipeline, rules *transform.Set, routes *route.Set, sk sink.Sink, state *checkpoint.State, item event.Event, catalogApplied bool) error {
 	routed := routes.Apply(item)
 	for _, dst := range routed {
-		projection := rules.ProjectedColumns(dst.SourceDatabase, dst.SourceTable)
-		decision := schemaevol.Decide(dst.DDL, projection, pipe.Sink.DropTruncate)
+		decision := schemaevol.Decide(dst.DDL, ddlVisibility(rules, dst.SourceDatabase, dst.SourceTable), pipe.Sink.DropTruncate)
+		if err := checkTransformDDL(rules, dst, decision); err != nil {
+			return err
+		}
 		change := decision.Change
 		change.Database = dst.Database
 		change.Table = dst.Table
@@ -372,6 +380,128 @@ func applyDDL(pipe *definition.Pipeline, rules *transform.Set, routes *route.Set
 		}
 	}
 	return nil
+}
+
+// ddlVisibility returns the source columns used to decide whether a column DDL
+// is visible. Nil means every source column is kept. An explicit projection
+// with no source references must not use an empty list: Decide treats empty as
+// every column visible.
+func ddlVisibility(rules *transform.Set, database, table string) []string {
+	refs := rules.ProjectionReferences(database, table)
+	if refs == nil {
+		return nil
+	}
+	if len(refs) == 0 {
+		return []string{"\x00"}
+	}
+	return refs
+}
+
+// checkTransformDDL refuses column changes that Transform depends on when the
+// current sink path cannot rebuild the output schema or refresh cached schema.
+func checkTransformDDL(
+	rules *transform.Set,
+	dst event.Event,
+	decision schemaevol.Decision,
+) error {
+	action := decision.Change.Action
+	switch action {
+	case schema.ActionAddColumn,
+		schema.ActionDropColumn,
+		schema.ActionRenameColumn,
+		schema.ActionModifyColumn:
+	default:
+		return nil
+	}
+
+	database, table := dst.SourceDatabase, dst.SourceTable
+	if database == "" {
+		database, table = dst.Database, dst.Table
+	}
+
+	column := decision.Change.Column
+	projRefs := rules.ProjectionReferences(database, table)
+	filterRefs := rules.FilterReferences(database, table)
+
+	// ProjectionReferences returns nil for *, omitted projection or no match.
+	// An explicit projection with no source references returns non-nil empty.
+	allColumns := projRefs == nil
+	projHit := allColumns || containsFold(projRefs, column)
+	filterHit := containsFold(filterRefs, column)
+
+	// A rename affects references to either the old or the new source name.
+	if action == schema.ActionRenameColumn {
+		projHit = projHit || containsFold(projRefs, decision.Change.NewName)
+		filterHit = filterHit || containsFold(filterRefs, decision.Change.NewName)
+	}
+
+	id := database + "." + table
+
+	// Filter dependencies must be checked independently of Projection.
+	// This also handles fields referenced by both Projection and Filter.
+	// The current DDL event does not provide the complete updated source
+	// schema, so the cached Filter schema cannot be safely refreshed here.
+	if filterHit {
+		switch action {
+		case schema.ActionDropColumn, schema.ActionRenameColumn:
+			return fmt.Errorf(
+				"transform: %v on %s column %s invalidates filter references",
+				action, id, column,
+			)
+		default:
+			return fmt.Errorf(
+				"transform: %v on %s column %s affects filter references; "+
+					"transform schema cache cannot be refreshed from DDL event",
+				action, id, column,
+			)
+		}
+	}
+
+	// Explicit projections cannot continue after a referenced source column
+	// is dropped or renamed. Their configured source references remain
+	// unchanged. Wildcard projection is different: its output follows the
+	// source schema and can continue through the existing DDL path.
+	if action == schema.ActionDropColumn ||
+		action == schema.ActionRenameColumn {
+		if projHit && !allColumns {
+			return fmt.Errorf(
+				"transform: %v on %s column %s affects explicit projection references; "+
+					"dropping or renaming referenced source columns is unsupported",
+				action, id, column,
+			)
+		}
+		return nil
+	}
+
+	// An unrelated source column does not affect this projection.
+	if !projHit {
+		return nil
+	}
+
+	// Direct identity projections can continue using the existing source DDL
+	// replay path for ADD/MODIFY. Computed or renamed outputs cannot safely
+	// replay source DDL because the sink schema uses transformed output names.
+	if rules.IdentityProjection(database, table) {
+		return nil
+	}
+
+	return fmt.Errorf(
+		"transform: %v on %s column %s affects projection references; "+
+			"sink schema cannot replay source DDL for computed or renamed output columns",
+		action, id, column,
+	)
+}
+
+func containsFold(names []string, want string) bool {
+	if want == "" {
+		return false
+	}
+	for _, name := range names {
+		if strings.EqualFold(name, want) {
+			return true
+		}
+	}
+	return false
 }
 
 // applyPostgresDDL hands one schema change to the PostgreSQL sink.
